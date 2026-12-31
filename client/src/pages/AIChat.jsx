@@ -1,5 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import ReactMarkdown from 'react-markdown';
+import { useAuth } from '../context/AuthContext';
 import {
   ChevronsRight,
   ChevronLeft,
@@ -15,6 +17,28 @@ import {
 const AI_API_URL = '/api/ai/chat';
 const CHAT_HISTORY_URL = '/api/chat/history';
 const CHAT_SESSION_URL = '/api/chat';
+
+const markdownComponents = {
+  h1: ({ children }) => <h1 className="text-base font-bold text-black mt-3 mb-1.5 border-b border-gray-200 pb-1">{children}</h1>,
+  h2: ({ children }) => <h2 className="text-sm font-bold text-black mt-3 mb-1">{children}</h2>,
+  h3: ({ children }) => <h3 className="text-xs font-bold uppercase tracking-wider text-black mt-2.5 mb-1">{children}</h3>,
+  p: ({ children }) => <p className="text-sm leading-relaxed text-[#1A1A1A] mb-2 last:mb-0">{children}</p>,
+  strong: ({ children }) => <strong className="font-bold text-black">{children}</strong>,
+  ul: ({ children }) => <ul className="list-disc pl-5 space-y-1 my-2 text-sm text-[#1A1A1A]">{children}</ul>,
+  ol: ({ children }) => <ol className="list-decimal pl-5 space-y-1 my-2 text-sm text-[#1A1A1A]">{children}</ol>,
+  li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+  blockquote: ({ children }) => <blockquote className="border-l-2 border-black pl-3 italic text-gray-700 my-2">{children}</blockquote>,
+  table: ({ children }) => <div className="overflow-x-auto my-2"><table className="w-full border-collapse border border-gray-200 text-xs">{children}</table></div>,
+  thead: ({ children }) => <thead className="bg-gray-100 text-black font-semibold">{children}</thead>,
+  th: ({ children }) => <th className="border border-gray-200 px-2.5 py-1.5 text-left">{children}</th>,
+  td: ({ children }) => <td className="border border-gray-200 px-2.5 py-1.5">{children}</td>,
+  code: ({ inline, children }) =>
+    inline ? (
+      <code className="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-xs text-black border border-gray-200">{children}</code>
+    ) : (
+      <pre className="overflow-x-auto rounded-lg bg-gray-900 p-3 font-mono text-xs text-gray-100 my-2"><code>{children}</code></pre>
+    ),
+};
 
 // Quick prompts for the empty/welcome state
 const QUICK_PROMPTS = [
@@ -41,6 +65,7 @@ const QUICK_PROMPTS = [
 ];
 
 export default function AIChat() {
+  const { updateUser, refreshUser } = useAuth();
   const [messages, setMessages] = useState([
     {
       id: 'init-1',
@@ -146,6 +171,8 @@ How can I assist your legal matter today?`,
         id: `ai-${Date.now()}`,
         sender: 'assistant',
         text: responseText,
+        question: trimmed,
+        canContinue: payload.canContinue === true,
         citedCases: Array.isArray(citedCases) ? citedCases : [],
         timestamp: new Date().toLocaleTimeString([], {
           hour: '2-digit',
@@ -154,6 +181,11 @@ How can I assist your legal matter today?`,
       };
 
       setMessages((prev) => [...prev, assistantMessage]);
+      const updatedCredits = res.data?.credits ?? payload?.credits;
+      if (typeof updatedCredits === 'number' && updateUser) {
+        updateUser({ credits: updatedCredits });
+      }
+      if (refreshUser) refreshUser();
       fetchHistory();
     } catch (err) {
       const detail =
@@ -174,6 +206,54 @@ How can I assist your legal matter today?`,
           }),
         },
       ]);
+    } finally {
+      setIsTyping(false);
+    }
+  };
+
+  const handleContinue = async (msg) => {
+    if (isTyping || !msg?.canContinue || !msg?.question || !msg?.text) return;
+    setIsTyping(true);
+    try {
+      const response = await axios.post(
+        AI_API_URL,
+        {
+          message: msg.question,
+          question: msg.question,
+          sessionId: activeSessionId,
+          continuation: { question: msg.question, previousAnswer: msg.text },
+        },
+        { headers: { 'Content-Type': 'application/json' }, timeout: 60000 }
+      );
+      const payload = response.data?.data ?? response.data ?? {};
+      const continuationText = payload.answer || payload.response || payload.reply || '';
+      if (!continuationText.trim()) throw new Error('The assistant returned an empty continuation.');
+
+      setMessages((current) => current.map((item) => item.id === msg.id ? {
+        ...item,
+        text: `${item.text}\n\n${continuationText.trim()}`,
+        canContinue: payload.canContinue === true,
+        citedCases: [
+          ...(item.citedCases || []),
+          ...(payload.citedCases || []).filter((caseItem) => !(item.citedCases || []).some((existing) =>
+            String(existing?._id || existing?.citation || existing?.caseTitle || existing) ===
+            String(caseItem?._id || caseItem?.citation || caseItem?.caseTitle || caseItem))),
+        ],
+      } : item));
+      if (payload.sessionId) setActiveSessionId(payload.sessionId);
+      const updatedCredits = response.data?.credits ?? payload?.credits;
+      if (typeof updatedCredits === 'number' && updateUser) updateUser({ credits: updatedCredits });
+      if (refreshUser) refreshUser();
+      fetchHistory();
+    } catch (error) {
+      const detail = error.response?.data?.message || error.message || 'Unable to continue the answer.';
+      setMessages((current) => [...current, {
+        id: `ai-continue-error-${Date.now()}`,
+        sender: 'assistant',
+        isError: true,
+        text: `I could not continue that answer. ${detail}`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      }]);
     } finally {
       setIsTyping(false);
     }
@@ -267,15 +347,21 @@ How can I assist your legal matter today?`,
       const data = response.data?.data;
       if (!data) throw new Error('Session not found.');
 
-      const loaded = (data.messages || []).map((message, index) => ({
-        id: `${data._id}-m${index}`,
-        sender: message.role,
-        text: message.text,
-        citedCases: Array.isArray(message.citedCases) ? message.citedCases : [],
-        timestamp: message.createdAt
-          ? new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-          : '',
-      }));
+      let previousQuestion = '';
+      const loaded = (data.messages || []).map((message, index) => {
+        if (message.role === 'user') previousQuestion = message.text;
+        return {
+          id: `${data._id}-m${index}`,
+          sender: message.role,
+          text: message.text,
+          question: message.role === 'assistant' ? previousQuestion : undefined,
+          canContinue: message.canContinue === true,
+          citedCases: Array.isArray(message.citedCases) ? message.citedCases : [],
+          timestamp: message.createdAt
+            ? new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : '',
+        };
+      });
 
       // Keep the conversation open even if an old session has no messages.
       setMessages(loaded.length > 0 ? loaded : WELCOME_MESSAGES);
@@ -686,9 +772,13 @@ How can Case Lens AI assist you with case precedents, legal research, or draftin
                   )}
 
                   {/* Message Body with clean paragraph/markdown support */}
-                  <div className="whitespace-pre-wrap space-y-2">
-                    {msg.text}
-                  </div>
+                  {msg.sender === 'assistant' ? (
+                    <div className="space-y-1.5">
+                      <ReactMarkdown components={markdownComponents}>{msg.text || ''}</ReactMarkdown>
+                    </div>
+                  ) : (
+                    <div className="whitespace-pre-wrap">{msg.text}</div>
+                  )}
 
                   {/* Cited Cases for Assistant Messages */}
                   {msg.sender === 'assistant' &&
@@ -714,7 +804,7 @@ How can Case Lens AI assist you with case precedents, legal research, or draftin
                                 className="rounded-lg border border-gray-200 bg-[#F5F5F5] px-3 py-2"
                               >
                                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                                  <span className="text-xs font-semibold text-white">
+                                  <span className="text-xs font-semibold text-black">
                                     {title}
                                   </span>
                                   {citation && (
@@ -742,6 +832,16 @@ How can Case Lens AI assist you with case precedents, legal research, or draftin
                   {msg.sender === 'assistant' && (
                     <div className="mt-3 pt-2 border-t border-gray-200 flex items-center justify-between text-xs text-gray-600">
                       <span className="text-[10px] text-gray-500">CaseLens Legal Engine</span>
+                        {msg.canContinue && msg.question && !msg.isError && (
+                        <button
+                          type="button"
+                          onClick={() => handleContinue(msg)}
+                          disabled={isTyping}
+                          className="mr-3 text-[#1A1A1A] font-semibold transition disabled:cursor-wait disabled:opacity-50 text-[11px]"
+                        >
+                          {isTyping ? 'Continuing…' : 'Continue answer · 1 credit'}
+                        </button>
+                      )}
                       <button
                         onClick={() => handleCopy(msg.text, msg.id)}
                         className="text-[#1A1A1A] transition flex items-center gap-1 text-[11px]"

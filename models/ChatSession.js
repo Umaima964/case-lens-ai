@@ -25,6 +25,11 @@ const chatMessageSchema = new mongoose.Schema(
       default: [],
     },
 
+    canContinue: {
+      type: Boolean,
+      default: false,
+    },
+
     isStarred: {
       type: Boolean,
       default: false,
@@ -34,8 +39,7 @@ const chatMessageSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
-  },
-  { _id: false }
+  }
 );
 
 const chatSessionSchema = new mongoose.Schema(

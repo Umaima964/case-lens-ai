@@ -1,8 +1,20 @@
 const mongoose = require('mongoose');
 const LegalCase = require('../models/LegalCase');
+const Statute = require('../models/Statute');
+const LegalTerm = require('../models/LegalTerm');
 const ChatSession = require('../models/ChatSession');
 // const { MAX_MESSAGES_PER_SESSION } = require('./chatSessionController');
 const { generateAIResponse } = require('../services/aiService');
+const { checkCredits, deductCredits } = require('../services/creditService');
+
+const CREDIT_COSTS = {
+  chat: 1,
+  caseAnalysis: 5,
+  drafting: 3,
+  summary: 2,
+  explain: 1,
+  dictionaryAI: 1,
+};
 
 // ─── In-Memory Case Store (fallback when MongoDB is unavailable) ────────────
 let inMemoryCases = [];
@@ -14,6 +26,96 @@ const findCaseByIdInMemory = (id) => {
 
 // Helper: escape regex special characters
 const escapeRegex = (value) => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const CASE_TEXT_FIELDS = [
+  'caseTitle', 'citation', 'citations', 'courtName', 'judgeNames', 'caseType',
+  'summary', 'fullText', 'keywords', 'verdict', 'facts', 'caseLaws',
+  'precedentComparison', 'supportingContradicting', 'opposingArguments',
+  'strengthsWeaknesses', 'legalIssues', 'lawsApplied', 'legalLaws',
+];
+
+const LEGAL_TOPIC_PATTERN = /\b(?:law|legal|case\s+law|legal\s+case|section|article|act|statute|court|judg(?:e)?ment|precedent|citation|property|land|tenant|rent|lease|inheritance|succession|contract|agreement|consideration|estoppel|tort|injunction|jurisdiction|easement|mortgage|probate|fiduciary|divorce|custody|marriage|bail|crime|criminal|civil|murder|theft|fraud|constitution|rights|plaint|petition|appeal|fir|police|evidence|punishment|liability|damages|notice|eviction|ownership|title deed|registry|transfer|possession|qabza|jaidad)\b/i;
+
+const SEARCH_STOP_WORDS = new Set([
+  'what', 'when', 'where', 'which', 'with', 'from', 'that', 'this', 'have', 'does',
+  'under', 'about', 'into', 'your', 'please', 'explain', 'define', 'how', 'tell',
+  'me', 'the', 'and', 'for', 'are', 'was', 'were', 'can', 'you', 'case', 'cases',
+  'law', 'laws', 'legal', 'old', 'past', 'search', 'find', 'any', 'some', 'give',
+]);
+
+const getSearchTerms = (message) => [...new Set(
+  String(message || '').toLowerCase().match(/[a-z0-9]+/g) || []
+)].filter((term) => term.length >= 3 && !SEARCH_STOP_WORDS.has(term)).slice(0, 8);
+
+const fieldText = (value) => Array.isArray(value)
+  ? value.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join(' ')
+  : String(value || '');
+
+const cleanText = (value, max = 2000) => String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+const answerText = (result) => (typeof result === 'string' ? result : String(result?.text || ''));
+const answerCanContinue = (result) => typeof result === 'object' && result?.canContinue === true;
+const cleanLegalAnswer = (value) => String(value || '')
+  .replace(/\bPAK-\d+\b/gi, '')
+  .split('\n')
+  .flatMap((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return [''];
+    if (/^\s*\|?\s*:?-{2,}(?:\s*\|\s*:?-{2,})+\s*\|?\s*$/.test(trimmed)) return [];
+    if (/^\s*\|?\s*case\s*\(citation\)\s*\|.*core\s+holding.*\|\s*$/i.test(trimmed)) return [];
+    if (trimmed.includes('|')) {
+      const cells = trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim()).filter(Boolean);
+      if (cells.length >= 2) return [`- **${cells[0]}** — ${cells.slice(1).join(' — ')}`];
+      return cells.length ? [cells[0]] : [];
+    }
+    return [line.replace(/\s{2,}/g, ' ')];
+  })
+  .join('\n')
+  .replace(/\n{3,}/g, '\n\n')
+  .trim();
+const publicCitation = (value) => /^PAK-\d+$/i.test(String(value || '').trim()) ? '' : String(value || '').trim();
+
+const scoreCaseMatch = (legalCase, terms, message) => {
+  const weights = { caseTitle: 7, legalLaws: 6, lawsApplied: 6, legalIssues: 5, keywords: 5, facts: 4, summary: 3, fullText: 1 };
+  let score = 0;
+  let matchedTerms = 0;
+  for (const term of terms) {
+    const pattern = new RegExp(`\\b${escapeRegex(term)}(?:s|es)?\\b`, 'i');
+    let found = false;
+    for (const [field, weight] of Object.entries(weights)) {
+      if (pattern.test(fieldText(legalCase?.[field]))) {
+        score += weight;
+        found = true;
+      }
+    }
+    if (found) matchedTerms += 1;
+  }
+  const requiredTerms = terms.length <= 2 ? 1 : 2;
+  if (matchedTerms < requiredTerms) return 0;
+  if (new RegExp(escapeRegex(String(message || '').trim()), 'i').test(fieldText(legalCase?.caseTitle))) score += 12;
+  return score + matchedTerms * 3;
+};
+
+const getSectionQuery = (message) => {
+  const match = String(message || '').match(/\b(?:section|sec\.?|s\.?)\s*(\d+[a-z]?(?:\([^)]+\))?)\b/i)
+    || String(message || '').match(/\bPPC\s*(\d+[a-z]?)\b/i);
+  return match ? match[1] : null;
+};
+
+const scoreSectionCase = (legalCase, sectionNumber) => {
+  const numberRegex = new RegExp(`\\b${escapeRegex(sectionNumber)}\\b`, 'i');
+  const contextRegex = /\b(?:section|sec\.?|ppc)\b|pakistan\s+penal\s+code/i;
+  const fields = CASE_TEXT_FIELDS.map((field) => {
+    const value = legalCase?.[field];
+    return [field, Array.isArray(value) ? value.join(' ') : String(value || '')];
+  });
+  const numberFields = fields.filter(([, value]) => numberRegex.test(value));
+  const coLocated = fields.filter(([, value]) => numberRegex.test(value) && contextRegex.test(value));
+  if (!numberFields.length || !fields.some(([, value]) => contextRegex.test(value))) return 0;
+  const structuredMatch = fields.some(([field, value]) =>
+    ['legalLaws', 'lawsApplied', 'legalIssues'].includes(field) && numberRegex.test(value) && contextRegex.test(value));
+  return (structuredMatch ? 100 : 0) + (coLocated.length ? 50 : 0) + coLocated.length * 5 + numberFields.length;
+};
 
 // Helper: search cases in memory
 const searchCasesInMemory = (queryOrKeywords) => {
@@ -83,14 +185,15 @@ const inMemoryChatSession = {
 
 // Real implementation uses MongoDB LegalCase search + AI. Fallback uses in-memory.
 
-const NO_CASES_DISCLAIMER =
-  'Note: I could not find specific cases in the database, but based on general Pakistani law:';
-
 const chatWithAI = async (req, res) => {
   try {
+    const continuation = req.body?.continuation && typeof req.body.continuation === 'object'
+      ? req.body.continuation
+      : null;
     const raw =
-      req.body?.message ?? req.body?.question ?? req.body?.prompt ?? req.body?.query ?? '';
+      continuation?.question ?? req.body?.message ?? req.body?.question ?? req.body?.prompt ?? req.body?.query ?? '';
     const message = String(raw).trim();
+    const previousAnswer = String(continuation?.previousAnswer || '').trim();
 
     if (!message) {
       return res.status(400).json({
@@ -106,6 +209,13 @@ const chatWithAI = async (req, res) => {
       });
     }
 
+    if (continuation && (!previousAnswer || previousAnswer.length > 12000)) {
+      return res.status(400).json({
+        success: false,
+        message: 'The earlier answer is missing or too long to continue safely.',
+      });
+    }
+
     // Too-short input — ask for a complete question (allow 3+ char terms like "bail")
     if (message.length < 3) {
       return res.status(200).json({
@@ -118,25 +228,72 @@ const chatWithAI = async (req, res) => {
       });
     }
 
-    // ── 1. Search MongoDB using case-insensitive Regex ───────────────────────
-    const searchRegex = new RegExp(escapeRegex(message), 'i');
+    if (!LEGAL_TOPIC_PATTERN.test(message)) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          question: message,
+          answer: 'I can help with Pakistani legal terms, statutes, case law, and legal research. Please ask a question related to law.',
+          citedCases: [],
+        },
+      });
+    }
+
+    const userId = req.user?._id || req.user?.id;
+    if (userId) {
+      const creditCheck = await checkCredits(userId, CREDIT_COSTS.chat);
+      if (!creditCheck.success) {
+        return res.status(402).json({
+          success: false,
+          message: creditCheck.message || 'Insufficient credits. Please subscribe to continue.',
+        });
+      }
+    }
+
+    // ── 1. Search MongoDB using keywords & case-insensitive Regex ────────────
+    const effectiveKeywords = getSearchTerms(message);
+    const sectionNumber = getSectionQuery(message);
     const isDbConnected = Boolean(global.dbConnected || mongoose.connection.readyState === 1);
     let relevantCases = [];
 
     if (isDbConnected) {
       try {
-        relevantCases = await LegalCase.find({
-          createdBy: null,
-          $or: [
-            { caseTitle: searchRegex },
-            { summary: searchRegex },
-            { facts: searchRegex },
-            { legalLaws: searchRegex },
-          ],
-          $text: { $search: effectiveKeywords.join(' ') }
-        })
-          .limit(5)
-          .lean();
+        if (sectionNumber) {
+          const numberPattern = new RegExp(`\\b${escapeRegex(sectionNumber)}\\b`, 'i');
+          const contextPattern = /\b(?:section|sec\.?|ppc)\b|pakistan\s+penal\s+code/i;
+          relevantCases = await LegalCase.find({
+            createdBy: null,
+            userId: null,
+            $and: [
+              { $or: CASE_TEXT_FIELDS.map((field) => ({ [field]: numberPattern })) },
+              { $or: CASE_TEXT_FIELDS.map((field) => ({ [field]: contextPattern })) },
+            ],
+          }).limit(500).lean();
+          relevantCases = relevantCases
+            .map((legalCase) => ({ legalCase, score: scoreSectionCase(legalCase, sectionNumber) }))
+            .filter((item) => item.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 5)
+            .map((item) => item.legalCase);
+        } else {
+          if (effectiveKeywords.length) {
+            const keywordQueries = effectiveKeywords.flatMap((keyword) => {
+              const pattern = new RegExp(`\\b${escapeRegex(keyword)}(?:s|es)?\\b`, 'i');
+              return CASE_TEXT_FIELDS.map((field) => ({ [field]: pattern }));
+            });
+            const candidates = await LegalCase.find({
+              createdBy: null,
+              userId: null,
+              $or: keywordQueries,
+            }).limit(400).lean();
+            relevantCases = candidates
+              .map((legalCase) => ({ legalCase, score: scoreCaseMatch(legalCase, effectiveKeywords, message) }))
+              .filter((item) => item.score > 0)
+              .sort((a, b) => b.score - a.score)
+              .slice(0, 5)
+              .map((item) => item.legalCase);
+          }
+        }
       } catch (dbError) {
         console.error('MongoDB case search error, falling back to in-memory:', dbError?.message || String(dbError));
         relevantCases = [];
@@ -144,51 +301,287 @@ const chatWithAI = async (req, res) => {
     }
 
     // ── 2. Fall back to inMemoryCases if MongoDB returned nothing ─────────────
-    if (relevantCases.length === 0) {
-      relevantCases = searchCasesInMemory(message);
-      if (relevantCases.length === 0) {
-        const regexConditions = effectiveKeywords.flatMap((keyword) => {
-          const pattern = { $regex: escapeRegex(keyword), $options: 'i' };
-          return [
-            { caseTitle: pattern },
-            { summary: pattern },
-            { facts: pattern },
-            { legalLaws: pattern },
-          ];
+    if (relevantCases.length === 0 && sectionNumber) {
+      const inMemoryPool = [
+        ...inMemoryCases,
+        ...(Array.isArray(global.memoryDB?.cases) ? global.memoryDB.cases : []),
+      ];
+      relevantCases = inMemoryPool
+        .map((legalCase) => ({ legalCase, score: scoreSectionCase(legalCase, sectionNumber) }))
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map((item) => item.legalCase);
+    } else if (relevantCases.length === 0) {
+      const memoryPool = [
+        ...inMemoryCases,
+        ...(Array.isArray(global.memoryDB?.cases) ? global.memoryDB.cases : []),
+      ];
+      relevantCases = memoryPool
+        .map((legalCase) => ({ legalCase, score: scoreCaseMatch(legalCase, effectiveKeywords, message) }))
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map((item) => item.legalCase);
+    }
+
+    let relevantStatutes = [];
+    if (isDbConnected && effectiveKeywords.length) {
+      try {
+        const statuteTerms = sectionNumber ? [sectionNumber, ...effectiveKeywords] : effectiveKeywords;
+        const statuteQueries = statuteTerms.flatMap((term) => {
+          const pattern = new RegExp(`\\b${escapeRegex(term)}(?:s|es)?\\b`, 'i');
+          return ['sectionNumber', 'actName', 'title', 'sectionText', 'keywords'].map((field) => ({ [field]: pattern }));
         });
-        if (regexConditions.length > 0) {
-          relevantCases = await LegalCase.find({ createdBy: null, $or: regexConditions })
-            .limit(3)
-            .select('caseTitle citation courtName summary keywords -_id');
-        }
+        const statuteCandidates = await Statute.find({ $or: statuteQueries }).limit(150).lean();
+        relevantStatutes = statuteCandidates
+          .map((statute) => {
+            const content = ['sectionNumber', 'actName', 'title', 'sectionText', 'keywords']
+              .map((field) => fieldText(statute[field])).join(' ');
+            const score = statuteTerms.reduce((total, term) => total + (new RegExp(`\\b${escapeRegex(term)}(?:s|es)?\\b`, 'i').test(content) ? 1 : 0), 0);
+            return { statute, score };
+          })
+          .filter((item) => item.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 5)
+          .map((item) => item.statute);
+      } catch (statuteError) {
+        console.error('MongoDB statute search error:', statuteError?.message || String(statuteError));
       }
     }
 
+    const statuteContextForQuery = relevantStatutes.map((statute) => [
+      `Section: ${cleanText(statute.sectionNumber, 100)}`,
+      `Act: ${cleanText(statute.actName, 150)}`,
+      `Title: ${cleanText(statute.title, 200)}`,
+      `Text: ${cleanText(statute.sectionText, 1800)}`,
+    ].join('\n')).join('\n\n');
+
+    let relevantTerms = [];
+    if (isDbConnected && effectiveKeywords.length) {
+      try {
+        const termQueries = effectiveKeywords.flatMap((term) => {
+          const pattern = new RegExp(`\\b${escapeRegex(term)}(?:s|es)?\\b`, 'i');
+          return ['term', 'englishDefinition', 'urduExplanation', 'example', 'relatedTerms'].map((field) => ({ [field]: pattern }));
+        });
+        relevantTerms = await LegalTerm.find({ $or: termQueries }).limit(3).lean();
+      } catch (termError) {
+        console.error('MongoDB legal term search error:', termError?.message || String(termError));
+      }
+    }
+    const termContextForQuery = relevantTerms.map((term) => [
+      `Term: ${cleanText(term.term, 120)}`,
+      `Definition: ${cleanText(term.englishDefinition, 700)}`,
+      term.urduExplanation ? `Urdu explanation: ${cleanText(term.urduExplanation, 500)}` : null,
+    ].filter(Boolean).join('\n')).join('\n\n');
+
     console.log('Found Cases:', relevantCases.length);
 
-    // ── 3A. No cases found: answer using general Pakistani law with disclaimer
-    if (relevantCases.length === 0) {
-      const generalPrompt =
-        'You are a Pakistani legal AI assistant. No matching cases were found in the local database for the user\'s query. ' +
-        'Answer the user\'s question using your general knowledge of Pakistani law. ' +
-        'You MUST begin your response with this exact disclaimer: "' + NO_CASES_DISCLAIMER + '"';
-
-      let answer = await generateAIResponse(
-        generalPrompt,
-        'No specific matching cases were found in the database. Use general Pakistani law.',
-        { userPrompt: message, temperature: 0.2, maxTokens: 1000 }
-      );
-
-      if (!answer.toLowerCase().includes('could not find specific cases in the database')) {
-        answer = NO_CASES_DISCLAIMER + '\n\n' + answer;
+    const persistChatSession = async (answer, cited = [], canContinue = false) => {
+      if (!isDbConnected || !userId) return req.body?.sessionId || null;
+      try {
+        let session = null;
+        if (req.body?.sessionId && mongoose.isValidObjectId(req.body.sessionId)) {
+          session = await ChatSession.findOne({ _id: req.body.sessionId, userId });
+        }
+        if (!session) {
+          session = await ChatSession.create({
+            userId,
+            title: message.slice(0, 80) || 'New Chat',
+            messages: [],
+          });
+        } else if (!session.title || session.title === 'New Chat') {
+          session.title = message.slice(0, 80);
+        }
+        if (continuation) {
+          const lastAssistant = [...session.messages].reverse().find((item) => item.role === 'assistant' || item.role === 'ai');
+          if (!lastAssistant || lastAssistant.canContinue !== true || String(lastAssistant.text || '').trim() !== previousAnswer) {
+            throw new Error('The chat answer changed before it could be continued. Please reload the conversation.');
+          }
+          lastAssistant.text = `${lastAssistant.text}\n\n${answer}`;
+          lastAssistant.canContinue = canContinue;
+          const existingIds = new Set((lastAssistant.citedCases || []).map((item) => String(item?._id || item?.citation || item?.caseTitle || item)));
+          lastAssistant.citedCases = [
+            ...(lastAssistant.citedCases || []),
+            ...(Array.isArray(cited) ? cited : []).filter((item) => !existingIds.has(String(item?._id || item?.citation || item?.caseTitle || item))),
+          ];
+        } else {
+          session.messages.push({ role: 'user', text: message, createdAt: new Date() });
+          session.messages.push({
+            role: 'assistant',
+            text: answer,
+            citedCases: Array.isArray(cited) ? cited : [],
+            canContinue,
+            createdAt: new Date(),
+          });
+        }
+        await session.save();
+        return session._id;
+      } catch (sessionError) {
+        console.error('Persist chat session error:', sessionError?.message || String(sessionError));
+        if (continuation) throw sessionError;
+        return req.body?.sessionId || null;
       }
+    };
+
+    if (continuation) {
+      const continuationCases = relevantCases.map((legalCase, index) => ({
+        _id: legalCase._id,
+        caseTitle: legalCase.caseTitle,
+        citation: publicCitation(legalCase.citation || legalCase.citations),
+        courtName: legalCase.courtName || '',
+        summary: cleanText(legalCase.summary || legalCase.fullText, 1000),
+        reference: `[${index + 1}]`,
+      }));
+      const continuationCaseContext = relevantCases.map((legalCase, index) => [
+        `[${index + 1}] Title: ${cleanText(legalCase.caseTitle, 200)}`,
+        publicCitation(legalCase.citation || legalCase.citations) ? `Citation: ${cleanText(publicCitation(legalCase.citation || legalCase.citations), 140)}` : null,
+        legalCase.courtName ? `Court: ${cleanText(legalCase.courtName, 120)}` : null,
+        `Summary: ${cleanText(legalCase.summary, 1000)}`,
+        legalCase.facts ? `Facts: ${cleanText(legalCase.facts, 800)}` : null,
+        legalCase.legalLaws?.length ? `Laws: ${cleanText(legalCase.legalLaws.join(', '), 400)}` : null,
+        legalCase.fullText ? `Judgment excerpt: ${cleanText(legalCase.fullText, 1600)}` : null,
+      ].filter(Boolean).join('\n')).join('\n\n');
+      const continuationContext = [
+        continuationCaseContext ? `RELEVANT CASES FROM REPOSITORY:\n${continuationCaseContext}` : 'RELEVANT CASES: None found in repository. Do not name or cite any case.',
+        statuteContextForQuery ? `STATUTES FROM REPOSITORY:\n${statuteContextForQuery}` : '',
+        termContextForQuery ? `LEGAL DICTIONARY:\n${termContextForQuery}` : '',
+        `ORIGINAL QUESTION:\n${message}`,
+        `ANSWER ALREADY SHOWN (continue from its ending; do not repeat it):\n${previousAnswer}`,
+      ].filter(Boolean).join('\n\n');
+      const continuationResult = await generateAIResponse(
+        'Continue the prior Pakistani legal answer from exactly where it stopped. Do not repeat the prior answer. ' +
+        'If it ends mid-sentence, complete that thought first, then add only the remaining useful explanation and a concise conclusion. ' +
+        'Answer only the original legal question. Never invent case names, citations, courts, dates, statutory wording, or quotations. ' +
+        'Use only repository cases supplied below for case references, cite only directly relevant cases with their [number], and never present internal PAK-#### labels as citations. ' +
+        'Do not use Markdown tables or pipe characters. Use short numbered headings and explain each relevant case separately with its holding and relevance. ' +
+        'If no relevant cases are supplied, do not mention or cite a case. Keep the continuation concise and complete.',
+        continuationContext,
+        { userPrompt: `Continue the answer to: ${message}`, temperature: 0.2, maxTokens: 1200, includeMetadata: true }
+      );
+      const continuationText = cleanLegalAnswer(answerText(continuationResult));
+      const canContinue = answerCanContinue(continuationResult);
+      const citedCasesUsed = continuationCases.filter((legalCase, index) =>
+        new RegExp(`\\[${index + 1}\\]`).test(continuationText));
+      const sessionId = await persistChatSession(continuationText, citedCasesUsed, canContinue);
+      const deduction = userId ? await deductCredits(userId, CREDIT_COSTS.chat) : null;
+      const updatedCredits = deduction?.success ? deduction.newCredits : undefined;
+      return res.status(200).json({
+        success: true,
+        credits: updatedCredits,
+        data: {
+          sessionId,
+          question: message,
+          answer: continuationText,
+          citedCases: citedCasesUsed,
+          credits: updatedCredits,
+          continued: true,
+          canContinue,
+        },
+      });
+    }
+
+    // ── 3A. No cases found: answer using general Pakistani law with disclaimer
+    if (sectionNumber) {
+      const sectionRegex = new RegExp(`\\b${escapeRegex(sectionNumber)}\\b`, 'i');
+      let statutes = [];
+      if (isDbConnected) {
+        try {
+          statutes = await Statute.find({
+            sectionNumber: sectionRegex,
+          }).limit(10).lean();
+        } catch (statuteError) {
+          console.error('MongoDB statute search error:', statuteError?.message || String(statuteError));
+        }
+      }
+
+      const statuteContext = statutes.map((statute) => [
+        `Section: ${String(statute.sectionNumber || '').slice(0, 100)}`,
+        `Act: ${String(statute.actName || '').slice(0, 150)}`,
+        `Title: ${String(statute.title || '').slice(0, 200)}`,
+        `Text: ${String(statute.sectionText || '').replace(/\s+/g, ' ').trim().slice(0, 1800)}`,
+      ].join('\n')).join('\n\n') || statuteContextForQuery || 'No matching statute text was found in the local statute repository.';
+
+      const explanationResult = await generateAIResponse(
+        'You are a Pakistani legal information assistant. Give a short, plain-language general explanation of the requested statutory section. ' +
+        'Use supplied statute text when available; if it is missing, explain cautiously from general legal knowledge and clearly say it must be verified. ' +
+        'Do not mention, name, cite, or summarize any court case or judgment. Do not invent quotations or claim the repository supplied text it did not supply.',
+        statuteContext,
+        { userPrompt: message, temperature: 0.2, maxTokens: 350, includeMetadata: true }
+      );
+      const generalExplanation = cleanLegalAnswer(answerText(explanationResult));
+      const canContinue = answerCanContinue(explanationResult);
+
+      const citedCases = relevantCases.map((legalCase, index) => ({
+        _id: legalCase._id,
+        caseTitle: legalCase.caseTitle,
+        citation: publicCitation(legalCase.citation || legalCase.citations),
+        courtName: legalCase.courtName || '',
+        summary: String(legalCase.summary || legalCase.fullText || '').replace(/\s+/g, ' ').trim().slice(0, 700),
+        reference: `[${index + 1}]`,
+      }));
+      const caseList = citedCases.length
+        ? citedCases.map((legalCase) => {
+            const details = [legalCase.citation, legalCase.courtName].filter(Boolean).join(' — ');
+            return `- **${legalCase.caseTitle || 'Untitled case'}**${details ? ` (${details})` : ''}${legalCase.summary ? `\n  ${legalCase.summary}` : ''}`;
+          }).join('\n')
+        : `No matching cases for section ${sectionNumber} were found in the case repository.`;
+      const answer = `**General legal information - please verify**\n\n${generalExplanation.trim()}\n\n**Matching cases from the repository**\n\n${caseList}`;
+      const deduction = userId ? await deductCredits(userId, CREDIT_COSTS.chat) : null;
+      const updatedCredits = deduction?.success ? deduction.newCredits : undefined;
+      const sessionId = await persistChatSession(answer, citedCases, canContinue);
 
       return res.status(200).json({
         success: true,
+        credits: updatedCredits,
+        data: { sessionId, question: message, answer, citedCases, credits: updatedCredits, canContinue },
+      });
+    }
+
+    if (relevantCases.length === 0) {
+      const generalPrompt =
+        'You are a Pakistani legal information and research assistant for Pakistani law. ' +
+        'Give a useful, direct explanation of the legal question. Use supplied statute and dictionary context when available and distinguish general legal information from verified repository material. ' +
+        'No matching cases were found in the local database for the user\'s query. ' +
+        'You may give general Pakistani legal information, but never name or imply a specific court case, judgment, party, docket, or legal citation unless it appears in the provided context. ' +
+        'Do not invent case names, citations, court names, dates, sections, or quotations. If the user asks for cases or citations, say no matching cases were found in the repository. ' +
+        'If the question is not about law, politely refuse and explain you only assist with Pakistani legal matters. ' +
+        'Begin with "General legal information - please verify". State separately whether relevant repository cases were found. ' +
+        'Always format responses with Markdown. Use headings for sections, bullet points for lists, bold for key terms. Keep responses structured and concise.';
+
+      const answerResult = await generateAIResponse(
+        generalPrompt,
+        [
+          'STATUTES FROM THE LOCAL REPOSITORY:', statuteContextForQuery || 'No matching statute text was found.',
+          'LEGAL TERMS FROM THE LOCAL DICTIONARY:', termContextForQuery || 'No matching dictionary entry was found.',
+          'CASE SEARCH RESULT: No sufficiently relevant matching cases were found in the local repository. Do not name or cite cases.',
+        ].join('\n\n'),
+        { userPrompt: message, temperature: 0.2, maxTokens: 1000, includeMetadata: true }
+      );
+      let answer = cleanLegalAnswer(answerText(answerResult));
+      const canContinue = answerCanContinue(answerResult);
+
+      if (!answer.toLowerCase().includes('general legal information - please verify')) {
+        answer = '**General legal information - please verify**\n\n' + answer;
+      }
+      if (!/no (?:matching|relevant|specific) cases? (?:were |was )?found|no cases (?:were |was )?found/i.test(answer)) {
+        answer += '\n\n**Case search:** No sufficiently relevant cases were found in the repository for this question.';
+      }
+
+      const deduction = userId ? await deductCredits(userId, CREDIT_COSTS.chat) : null;
+      const updatedCredits = deduction?.success ? deduction.newCredits : undefined;
+      const sessionId = await persistChatSession(answer, [], canContinue);
+
+      return res.status(200).json({
+        success: true,
+        credits: updatedCredits,
         data: {
+          sessionId,
           question: message,
           answer,
           citedCases: [],
+          credits: updatedCredits,
+          canContinue,
         },
       });
     }
@@ -203,9 +596,9 @@ const chatWithAI = async (req, res) => {
     const citedCases = relevantCases.map((legalCase, index) => ({
       _id: legalCase._id,
       caseTitle: legalCase.caseTitle,
-      citation: legalCase.citation,
+      citation: publicCitation(legalCase.citation || legalCase.citations),
       courtName: legalCase.courtName,
-      summary: cleanField(legalCase.summary, 1500),
+      summary: cleanField(legalCase.summary || legalCase.fullText, 1500),
       reference: `[${index + 1}]`,
     }));
 
@@ -216,51 +609,82 @@ const chatWithAI = async (req, res) => {
           : (legalCase.lawsApplied || []);
         return [
           `[${index + 1}] Title: ${cleanField(legalCase.caseTitle, 200)}`,
-          legalCase.citation ? `Citation: ${cleanField(legalCase.citation, 120)}` : null,
+          publicCitation(legalCase.citation || legalCase.citations) ? `Citation: ${cleanField(publicCitation(legalCase.citation || legalCase.citations), 120)}` : null,
           legalCase.courtName ? `Court: ${cleanField(legalCase.courtName, 120)}` : null,
           `Summary: ${cleanField(legalCase.summary, 1200) || 'Not available'}`,
           legalCase.facts ? `Facts: ${cleanField(legalCase.facts, 1000)}` : null,
+          legalCase.keyFacts?.length ? `Key Facts: ${cleanField(legalCase.keyFacts.join('; '), 800)}` : null,
           laws.length ? `Legal Laws: ${cleanField(laws.join(', '), 500)}` : null,
+          legalCase.keywords?.length ? `Keywords: ${cleanField(legalCase.keywords.join(', '), 400)}` : null,
+          legalCase.fullText ? `Judgment Text Excerpt: ${cleanField(legalCase.fullText, 2600)}` : null,
         ]
           .filter(Boolean)
           .join('\n');
       })
       .join('\n\n');
 
-    console.log('Context sent to AI:\n', contextString);
+    const fullContextString = [
+      contextString,
+      statuteContextForQuery ? `STATUTES FROM LOCAL REPOSITORY:\n${statuteContextForQuery}` : '',
+      termContextForQuery ? `LEGAL DICTIONARY ENTRIES:\n${termContextForQuery}` : '',
+    ].filter(Boolean).join('\n\n');
 
     const caseOnlyPrompt =
-      'You are a legal AI assistant. You MUST answer the user\'s question using ONLY the cases provided in the Context below. ' +
-      'Do NOT use your general knowledge or any external case law. Only cite the cases provided in the context. ' +
-      'Summarize the relevant points from these cases and reference them by their [number] or citation.';
+      'You are a Pakistani legal information and research assistant. Answer the legal question clearly, explaining relevant legal principles in plain language. ' +
+      'Use only supplied case/statute/dictionary material for claims about specific cases, citations, or statutory wording. General legal explanation is allowed but label it "General legal information - please verify". ' +
+      'Do NOT use external case law. Only cite cases provided in the context. ' +
+      'Never create or guess a case name, citation, court, year, verdict, or quotation. Only reproduce those details when they appear in the context; otherwise say they are not available in the repository. ' +
+      'Never include internal database IDs such as PAK-1412 anywhere in the answer; these are not legal citations. ' +
+      'Discuss only cases directly relevant to the question. For every case you actually discuss, include its supplied [number] reference immediately after its title; do not list other cases. ' +
+      'Use the exact supplied citation when you provide one. Keep the answer focused and under 600 words, with at most 3 directly relevant cases, and finish with a complete conclusion. ' +
+      'Do not use Markdown tables or pipe characters. Use short numbered headings in a logical order and explain each case as a separate bullet with its holding and relevance. ' +
+      'Always format responses with Markdown. Use headings for sections, bullet points for lists, bold for key terms. Keep responses structured and concise.';
 
-    const answer = await generateAIResponse(
+    const answerResult = await generateAIResponse(
       caseOnlyPrompt,
-      contextString,
-      { userPrompt: message, temperature: 0.2, maxTokens: 1000 }
+      fullContextString,
+      { userPrompt: message, temperature: 0.2, maxTokens: 1600, includeMetadata: true }
     );
+    const answer = cleanLegalAnswer(answerText(answerResult));
+    const canContinue = answerCanContinue(answerResult);
 
     // Consistency guarantee
-    const refused = answer.toLowerCase().includes('could not find any relevant cases');
-    const refusedCitedCases = refused ? [] : citedCases;
+    const citedCasesUsed = citedCases.filter((legalCase, index) =>
+      new RegExp(`\\[${index + 1}\\]`).test(answer));
+
+    const deduction = userId ? await deductCredits(userId, CREDIT_COSTS.chat) : null;
+    const updatedCredits = deduction?.success ? deduction.newCredits : undefined;
+    const sessionId = await persistChatSession(answer, citedCasesUsed, canContinue);
 
     return res.status(200).json({
       success: true,
+      credits: updatedCredits,
       data: {
+        sessionId,
         question: message,
         answer,
-        citedCases: refusedCitedCases,
+        citedCases: citedCasesUsed,
+        credits: updatedCredits,
+        canContinue,
       },
     });
   } catch (error) {
-    console.error('AI provider error:', error?.message || String(error));
+    const status = Number(error?.status || error?.statusCode || error?.response?.status);
+    console.error('AI provider request failed:', { provider: process.env.AI_PROVIDER || 'kie', status: status || 'unknown', code: error?.code || 'unknown' });
+    const message = status === 401 || status === 403
+      ? 'The AI provider rejected its credentials or access. Check the configured provider API key and permissions.'
+      : status === 429
+        ? 'The AI provider rate limit or quota has been reached. Check the provider usage limits and try again later.'
+        : status === 400 || status === 404
+          ? 'The AI provider rejected the request or model configuration. Check the configured model name.'
+          : 'The AI assistant could not complete this request. Check the server logs and provider status, then try again.';
     return res.status(500).json({
       success: false,
-      message: error?.message || 'Server error while processing the AI request.',
+      message,
     });
   }
+  
 };
-
 // DEFAULT CASE CHAT WELCOME
 const DEFAULT_CASE_CHAT_WELCOME = [
   { role: 'ai', text: 'Hello! I have analyzed this case. What would you like to know?' },

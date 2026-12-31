@@ -73,7 +73,7 @@ const searchCases = async (req, res) => {
     // Strategy 2: MongoDB Full-Text Search
     // Preferred - uses the text index for fast, relevance-ranked results.
     try {
-      const textQuery = { createdBy: null, $text: { $search: searchTerm } };
+      const textQuery = { createdBy: null, userId: null, $text: { $search: searchTerm } };
 
       let totalQuery = 0;
       let casesQuery;
@@ -97,6 +97,7 @@ const searchCases = async (req, res) => {
       const regex = new RegExp(searchTerm, 'i');
       const regexQuery = {
         createdBy: null,
+        userId: null,
         $or: [
           { caseTitle: regex },
           { citation: regex },

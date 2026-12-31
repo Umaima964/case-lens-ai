@@ -4,6 +4,16 @@ const OpenAI = require('openai');
 
 const getAIProvider = () => String(process.env.AI_PROVIDER || 'kie').trim().toLowerCase();
 
+const responseResult = (text, finishReason, options) => {
+  if (!options.includeMetadata) return text;
+  const normalizedReason = String(finishReason || '').toLowerCase().replace(/[\s-]+/g, '_');
+  return {
+    text,
+    finishReason: finishReason || null,
+    canContinue: normalizedReason === 'length' || normalizedReason === 'max_tokens',
+  };
+};
+
 const generateAIResponse = async (prompt, context, options = {}) => {
   // Callers may pin a provider (e.g. Legal Drafting prefers Groq when a
   // GROQ_API_KEY is present) without changing the global AI_PROVIDER.
@@ -34,7 +44,7 @@ const generateAIResponse = async (prompt, context, options = {}) => {
     );
     const text = result.response?.text?.().trim();
     if (!text) throw new Error('Gemini returned an empty completion.');
-    return text;
+    return responseResult(text, result.response?.candidates?.[0]?.finishReason, options);
   }
 
   // ==========================================
@@ -62,7 +72,7 @@ const generateAIResponse = async (prompt, context, options = {}) => {
     });
     const text = completion.choices[0]?.message?.content?.trim();
     if (!text) throw new Error('Groq returned an empty completion.');
-    return text;
+    return responseResult(text, completion.choices[0]?.finish_reason, options);
   }
 
   // ==========================================
@@ -101,7 +111,7 @@ const generateAIResponse = async (prompt, context, options = {}) => {
 
       const text = completion.choices[0].message?.content?.trim();
       if (!text) throw new Error('Kie.ai returned an empty completion.');
-      return text;
+      return responseResult(text, completion.choices[0].finish_reason, options);
 
     } catch (error) {
       console.error("Kie.ai API Error Details:", error.response ? error.response.data : error.message);

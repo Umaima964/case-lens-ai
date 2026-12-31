@@ -25,6 +25,13 @@ const definitions = {
     fields: ['caseTitle', 'citation', 'courtName', 'judgeNames', 'decisionDate', 'caseType', 'summary', 'fullText', 'keywords', 'verdict'],
     identity: (row) => row.citation ? { citation: row.citation } : { caseTitle: row.caseTitle, courtName: row.courtName },
   },
+  'case-laws': {
+    Model: LegalCase,
+    type: 'LegalCase',
+    required: ['caseTitle', 'courtName', 'summary'],
+    fields: ['caseTitle', 'citation', 'courtName', 'judgeNames', 'decisionDate', 'caseType', 'summary', 'fullText', 'keywords', 'verdict'],
+    identity: (row) => row.citation ? { citation: row.citation } : { caseTitle: row.caseTitle, courtName: row.courtName },
+  },
   statutes: {
     Model: Statute,
     type: 'Statute',
@@ -85,7 +92,7 @@ const parseRow = (raw, definition) => {
 const bulkImport = async (req, res) => {
   try {
     const definition = definitions[req.params.resource];
-    if (!definition) return res.status(400).json({ success: false, message: 'Resource must be users, cases, statutes, dictionary, packages, or draft-templates.' });
+    if (!definition) return res.status(400).json({ success: false, message: 'Resource must be users, cases, case-laws, statutes, dictionary, packages, or draft-templates.' });
     if (!req.file) return res.status(400).json({ success: false, message: 'Choose a CSV file to import.' });
     const mode = String(req.query.mode || 'insert').toLowerCase();
     if (!['insert', 'update', 'upsert'].includes(mode)) return res.status(400).json({ success: false, message: 'Mode must be insert, update, or upsert.' });
@@ -104,6 +111,10 @@ const bulkImport = async (req, res) => {
     for (const [index, raw] of rows.entries()) {
       const rowNumber = index + 2;
       const payload = parseRow(raw, definition);
+      if (req.params.resource === 'case-laws') {
+        payload.createdBy = null;
+        payload.userId = null;
+      }
       const missingValues = definition.required.filter((field) => raw[field] === undefined || raw[field] === '');
       if (missingValues.length) { errors.push({ row: rowNumber, message: `Missing ${missingValues.join(', ')}` }); continue; }
       if ((req.params.resource === 'packages') && (!Number.isInteger(payload.credits) || payload.credits < 0 || !Number.isFinite(payload.price) || payload.price < 0)) {
@@ -121,7 +132,7 @@ const bulkImport = async (req, res) => {
       if (req.params.resource === 'draft-templates' && Draft.DOCUMENT_TYPES.includes(payload.name)) {
         errors.push({ row: rowNumber, message: 'This name is reserved for a built-in template.' }); continue;
       }
-      if (req.params.resource === 'cases' && payload.decisionDate && Number.isNaN(payload.decisionDate.getTime())) {
+      if (['cases', 'case-laws'].includes(req.params.resource) && payload.decisionDate && Number.isNaN(payload.decisionDate.getTime())) {
         errors.push({ row: rowNumber, message: 'Invalid decisionDate.' }); continue;
       }
       try {
@@ -130,8 +141,10 @@ const bulkImport = async (req, res) => {
           inserted += 1;
           continue;
         }
-        const filter = req.params.resource === 'cases'
-          ? { createdBy: null, ...definition.identity(payload) }
+        const filter = req.params.resource === 'case-laws'
+          ? { createdBy: null, userId: null, ...definition.identity(payload) }
+          : req.params.resource === 'cases'
+            ? { $nor: [{ createdBy: null, userId: null }], ...definition.identity(payload) }
           : definition.identity(payload);
         const existing = await definition.Model.findOne(filter).select('_id name').lean();
         if (existing) {
@@ -140,7 +153,7 @@ const bulkImport = async (req, res) => {
             continue;
           }
           await definition.Model.updateOne(
-            req.params.resource === 'cases' ? { _id: existing._id, createdBy: null } : { _id: existing._id },
+            req.params.resource === 'case-laws' ? { _id: existing._id, createdBy: null, userId: null } : req.params.resource === 'cases' ? { _id: existing._id, $nor: [{ createdBy: null, userId: null }] } : { _id: existing._id },
             { $set: payload },
             { runValidators: true }
           );
@@ -184,7 +197,8 @@ const bulkDelete = async (req, res) => {
       if (linkedUsers > 0) return res.status(409).json({ success: false, message: `${linkedUsers} user(s) are assigned to selected packages. Reassign their packages first.` });
     }
     const deleteFilter = { _id: { $in: ids } };
-    if (req.params.resource === 'cases') deleteFilter.createdBy = null;
+    if (req.params.resource === 'cases') deleteFilter.$nor = [{ createdBy: null, userId: null }];
+    if (req.params.resource === 'case-laws') { deleteFilter.createdBy = null; deleteFilter.userId = null; }
     const result = await definition.Model.deleteMany(deleteFilter);
     await AuditLog.create({ actor: req.user._id, actorName: req.user.fullName, action: 'bulk.deleted', targetType: definition.type, details: `${result.deletedCount} records deleted` }).catch((error) => console.error('Bulk audit log error:', error.message));
     res.json({ success: true, deleted: result.deletedCount });

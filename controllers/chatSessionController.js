@@ -102,6 +102,7 @@ const getSession = async (req, res) => {
           role: message.role,
           text: message.text,
           citedCases: Array.isArray(message.citedCases) ? message.citedCases : [],
+          canContinue: message.canContinue === true,
           createdAt: message.createdAt,
         })),
       },
